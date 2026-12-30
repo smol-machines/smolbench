@@ -50,7 +50,8 @@ SMOLVM=$(which smolvm) ./smolbench/bench_cold_start.sh 20
 ## Suites
 
 Every command a suite runs must succeed and guest output is checked, so a
-broken binary fails the suite instead of looking fast.
+broken binary fails the suite instead of looking fast. When a suite fails,
+`run_all.sh` records its error in the report and exits 1.
 
 ### cold_start
 
