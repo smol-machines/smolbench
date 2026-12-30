@@ -17,6 +17,7 @@ ITERATIONS="${ITERATIONS:-5}"
 _BENCH_SERVER_PID=""
 _BENCH_VMS=()
 _BENCH_SANDBOXES=()
+_BENCH_MACHINES=()
 
 # --- Binary resolution ---
 
@@ -70,6 +71,34 @@ measure_ms() {
     echo $(( end - start ))
 }
 
+# Run a command and print how long it took in ms, measured inside one python
+# process so interpreter startup is not part of the sample. Its stdout goes
+# to $WORK/out. A failing command fails the suite.
+timed() {
+    python3 - "$WORK/out" "$@" << 'PYEOF'
+import subprocess, sys, time
+out, cmd = sys.argv[1], sys.argv[2:]
+start = time.perf_counter()
+proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+ms = (time.perf_counter() - start) * 1000
+open(out, "wb").write(proc.stdout)
+if proc.returncode != 0:
+    sys.stderr.write(f"{' '.join(cmd)} exited {proc.returncode}: {(proc.stdout + proc.stderr).decode(errors='replace')[-400:]}\n")
+    sys.exit(1)
+print(round(ms, 1))
+PYEOF
+}
+
+# Fail the suite unless the last timed command printed exactly $1.
+expect_out() {
+    local got
+    got="$(tr -d '\r' < "$WORK/out" | sed -e 's/[[:space:]]*$//')"
+    if [[ "$got" != "$1" ]]; then
+        log "    expected '$1', got '$got'"
+        exit 1
+    fi
+}
+
 # --- Stats ---
 
 # Input: comma-separated numbers. Output: JSON object.
@@ -87,6 +116,10 @@ else:
          'stdDev': round(statistics.stdev(samples), 1), 'median': round(statistics.median(samples), 1), 'samples': samples}
 print(json.dumps(r))
 "
+}
+
+stats() {
+    calc_stats "$(IFS=,; echo "$*")"
 }
 
 # --- System info ---
@@ -195,9 +228,32 @@ api_delete_sandbox() {
     api_delete "/api/v1/sandboxes/$1?force=true" > /dev/null 2>&1 || true
 }
 
-# --- Cleanup ---
+# --- Machines ---
+
+machine() {
+    timed $SMOLVM machine "$@" > /dev/null
+}
+
+new_machine() {
+    _BENCH_MACHINES+=("$1")
+    machine create --name "$1" "${@:2}"
+}
+
+# --- Setup and cleanup ---
+
+init_bench() {
+    init_smolvm
+    WORK="$(mktemp -d)"
+    trap cleanup_bench EXIT
+}
 
 cleanup_bench() {
+    local vm
+    for vm in "${_BENCH_MACHINES[@]:-}"; do
+        [[ -z "$vm" ]] && continue
+        machine delete --name "$vm" --cascade 2> /dev/null || true
+        machine delete --name "$vm" -f 2> /dev/null || true
+    done
     for vm in "${_BENCH_VMS[@]:-}"; do
         [[ -z "$vm" ]] && continue
         cli_delete_vm "$vm"
@@ -209,6 +265,7 @@ cleanup_bench() {
         api_delete_sandbox "$sb"
     done
     stop_server
+    rm -rf "${WORK:-}"
 }
 
 # --- Output (all to stderr, stdout reserved for JSON) ---

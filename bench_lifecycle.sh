@@ -19,62 +19,8 @@ ITERATIONS="${1:-${ITERATIONS:-5}}"
 IMAGE="${BENCH_IMAGE:-alpine:3.20}"
 CP_MIB="${BENCH_CP_MIB:-256}"
 PREFIX="bench-lc-$$"
-WORK="$(mktemp -d)"
 
-init_smolvm
-
-_LC_MACHINES=()
-
-cleanup_lifecycle() {
-    for vm in "${_LC_MACHINES[@]:-}"; do
-        [[ -z "$vm" ]] && continue
-        $SMOLVM machine delete --name "$vm" --cascade > /dev/null 2>&1 || true
-        $SMOLVM machine delete --name "$vm" -f > /dev/null 2>&1 || true
-    done
-    rm -rf "$WORK"
-}
-trap cleanup_lifecycle EXIT
-
-# Run a command and print how long it took in ms, measured inside one python
-# process so interpreter startup is not part of the sample. Its stdout goes
-# to $WORK/out. A failing command fails the suite.
-timed() {
-    python3 - "$WORK/out" "$@" << 'PYEOF'
-import subprocess, sys, time
-out, cmd = sys.argv[1], sys.argv[2:]
-start = time.perf_counter()
-proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-ms = (time.perf_counter() - start) * 1000
-open(out, "wb").write(proc.stdout)
-if proc.returncode != 0:
-    sys.stderr.write(f"{' '.join(cmd)} exited {proc.returncode}: {proc.stderr.decode()[-400:]}\n")
-    sys.exit(1)
-print(round(ms, 1))
-PYEOF
-}
-
-# Fail the suite unless the last timed command printed exactly $1.
-expect_out() {
-    local got
-    got="$(tr -d '\r' < "$WORK/out" | sed -e 's/[[:space:]]*$//')"
-    if [[ "$got" != "$1" ]]; then
-        log "    expected '$1', got '$got'"
-        exit 1
-    fi
-}
-
-machine() {
-    $SMOLVM machine "$@" > /dev/null 2>&1
-}
-
-new_machine() {
-    _LC_MACHINES+=("$1")
-    machine create --name "$1" "${@:2}"
-}
-
-stats() {
-    calc_stats "$(IFS=,; echo "$*")"
-}
+init_bench
 
 log_header "Lifecycle Benchmarks"
 log "Iterations: $ITERATIONS"
@@ -160,7 +106,7 @@ for i in $(seq 1 "$ITERATIONS"); do
     pause_times+=("$(python3 -c "print(round($pause * 1000, 1))")")
 
     restored="$PREFIX-restored"
-    _LC_MACHINES+=("$restored")
+    _BENCH_MACHINES+=("$restored")
     a=$(timed $SMOLVM machine create --name "$restored" --from "$WORK/c.checkpoint")
     b=$(timed $SMOLVM machine start --name "$restored")
     c=$(timed $SMOLVM machine exec --name "$restored" -- cat /workspace/s)
@@ -181,7 +127,7 @@ new_machine "$SRC"
 $SMOLVM machine start --name "$SRC" --branchable > /dev/null 2>&1
 for i in $(seq 1 "$ITERATIONS"); do
     child="$PREFIX-child"
-    _LC_MACHINES+=("$child")
+    _BENCH_MACHINES+=("$child")
     branch_times+=("$(timed $SMOLVM machine branch --from "$SRC" -n "$child")")
     timed $SMOLVM machine exec --name "$child" -- echo child > /dev/null
     expect_out child
