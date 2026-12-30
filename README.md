@@ -24,7 +24,7 @@ machine lifecycle operations across host, CLI, and HTTP API paths.
 ## Requirements
 
 - bash 4+, python3, curl, wget, dd, nslookup
-- `/dev/kvm` access (user must be in `kvm` group or root)
+- Linux: `/dev/kvm` access (user must be in `kvm` group or root). The suites also run on macOS.
 - smolvm binary (auto-detected from `target/release/` or `target/debug/`)
 
 Optional: write access to `/proc/sys/vm/drop_caches` for accurate IO read
@@ -49,16 +49,18 @@ SMOLVM=$(which smolvm) ./smolbench/bench_cold_start.sh 20
 
 ## Suites
 
+Every command a suite runs must succeed and guest output is checked, so a
+broken binary fails the suite instead of looking fast.
+
 ### cold_start
 
 Measures VM startup latency: fork, kernel boot, init, agent ready.
 
 | Test | What it measures |
 |------|-----------------|
-| `microvmStart` | Stop-to-start cycle |
+| `microvmStart` | Start of a stopped machine |
 | `microvmStartExec` | Start + first exec round-trip |
-| `sandboxCreateStart` | Create + start from scratch |
-
+| `microvmCreateStart` | Create + start from scratch |
 
 ### cpu
 
@@ -75,11 +77,12 @@ CPU loop baselines are skipped on host (KVM is near-native for compute).
 
 ### io
 
-Measures disk throughput via `dd`. Host baselines show virtiofs overhead.
+Measures disk throughput via `dd`. Host baselines show the overhead
+of the virtual disk.
 
 | Test | Unit | Description |
 |------|------|-------------|
-| `sequentialWriteMBps` | MB/s | 128 MiB write |
+| `sequentialWriteMBps` | MB/s | 128 MiB write, flushed to disk |
 | `sequentialReadMBps` | MB/s | 128 MiB read (caches dropped) |
 | `randomIo4kMs` | ms | 1000 x 4K file writes |
 
@@ -95,11 +98,9 @@ VM tests if the guest has no connectivity (host baselines still run).
 
 ### lifecycle
 
-Times the machine operations most workflows are built from. Every timed
-operation must succeed and its result is checked: exec output is compared,
-copied files are compared byte for byte, a restored machine must read back a
-file written before the checkpoint, and a branch child must exec. A broken
-binary fails the suite instead of looking fast. Image runs are skipped if the
+Times the machine operations most workflows are built from. Copied files are
+compared byte for byte, a restored machine must read back a file written before
+the checkpoint, and a branch child must exec. Image runs are skipped if the
 image cannot be pulled.
 
 | Test | Unit | Description |
@@ -124,7 +125,7 @@ suite outputs into a single report:
 ```json
 {
   "system": { "cpu": "...", "arch": "...", "memoryMb": 16384, ... },
-  "config": { "iterations": 5, "suites": ["cold_start", "cpu", "io", "network"] },
+  "config": { "iterations": 5, "suites": ["cold_start", "cpu", "io", "network", "lifecycle"] },
   "results": {
     "io": {
       "host": { "sequentialWriteMBps": { "avg": 2800, "min": 2600, ... }, ... },

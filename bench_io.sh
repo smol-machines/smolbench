@@ -3,7 +3,7 @@
 # Benchmark: IO throughput inside microVMs.
 #
 # Measures sequential read/write and small random IO via dd.
-# Host baselines show virtiofs overhead.
+# Host baselines show the overhead of the virtual disk.
 #
 # Usage: ./smolbench/bench_io.sh [iterations]
 # Output: JSON to stdout
@@ -17,26 +17,25 @@ ITERATIONS="${1:-${ITERATIONS:-3}}"
 VM_NAME="bench-io-$$"
 DD_COUNT=128  # MiB
 
-init_smolvm
+RANDOM_IO='j=0; while [ $j -lt 1000 ]; do dd if=/dev/zero of=$0_$j bs=4096 count=1 2>/dev/null || exit 1; j=$((j+1)); done'
 
-trap 'rm -f /tmp/smolbench_write /tmp/smolbench_rand_*; cleanup_bench' EXIT
+init_bench
 
 log_header "IO Throughput Benchmarks"
 log "Iterations: $ITERATIONS"
 log "Block size: ${DD_COUNT}MiB"
 
-# Parse dd stderr for MB/s. Extracts bytes and seconds, computes MB/s.
-parse_dd_mbps() {
-    echo "$1" | python3 -c "
+# Print the MB/s dd reported in $WORK/out. GNU and busybox dd say "copied",
+# macOS dd says "transferred in".
+dd_mbps() {
+    python3 - "$WORK/out" << 'PYEOF'
 import re, sys
-text = sys.stdin.read()
-m = re.search(r'(\d+)\s+bytes.*copied,\s*([\d.]+)\s*s', text)
-if m:
-    b, s = int(m.group(1)), float(m.group(2))
-    print(f'{b / s / 1048576:.1f}' if s > 0 else '0')
-else:
-    print('0')
-"
+text = open(sys.argv[1]).read()
+m = re.search(r'(\d+) bytes.*(?:copied,|transferred in) ([\d.e-]+) s', text)
+if not m:
+    sys.exit(f"no dd throughput in: {text}")
+print(f"{int(m.group(1)) / float(m.group(2)) / 1048576:.1f}")
+PYEOF
 }
 
 # -- Host: Sequential write
@@ -47,8 +46,8 @@ log "  [Host] Sequential write (dd, ${DD_COUNT}MiB)"
 declare -a host_write_mbps=()
 
 for i in $(seq 1 "$ITERATIONS"); do
-    output=$(dd if=/dev/zero of=/tmp/smolbench_write bs=1M count=$DD_COUNT 2>&1) || true
-    mbps=$(parse_dd_mbps "$output")
+    timed sh -c "dd if=/dev/zero of=$WORK/write bs=1048576 count=$DD_COUNT conv=fsync 2>&1" > /dev/null
+    mbps=$(dd_mbps)
     host_write_mbps+=("$mbps")
     log "    Run $i: ${mbps} MB/s"
 done
@@ -62,8 +61,8 @@ declare -a host_read_mbps=()
 
 for i in $(seq 1 "$ITERATIONS"); do
     sh -c 'echo 3 > /proc/sys/vm/drop_caches' 2>/dev/null || true
-    output=$(dd if=/tmp/smolbench_write of=/dev/null bs=1M 2>&1) || true
-    mbps=$(parse_dd_mbps "$output")
+    timed sh -c "dd if=$WORK/write of=/dev/null bs=1048576 2>&1" > /dev/null
+    mbps=$(dd_mbps)
     host_read_mbps+=("$mbps")
     log "    Run $i: ${mbps} MB/s"
 done
@@ -76,21 +75,16 @@ log "  [Host] Small random IO (4K writes x 1000)"
 declare -a host_random_times=()
 
 for i in $(seq 1 "$ITERATIONS"); do
-    duration=$(measure_ms sh -c 'j=0; while [ $j -lt 1000 ]; do dd if=/dev/zero of=/tmp/smolbench_rand_$j bs=4096 count=1 2>/dev/null; j=$((j+1)); done')
+    duration=$(timed sh -c "$RANDOM_IO" "$WORK/rand")
     host_random_times+=("$duration")
     log_result "$i" "$duration"
 done
 
-rm -f /tmp/smolbench_write /tmp/smolbench_rand_*
-
 # -- CLI: Setup
 
 log "Setting up microVM for CLI tests..."
-$SMOLVM microvm stop "$VM_NAME" > /dev/null 2>&1 || true
-$SMOLVM microvm delete "$VM_NAME" -f > /dev/null 2>&1 || true
-$SMOLVM microvm create "$VM_NAME" > /dev/null 2>&1
-_BENCH_VMS+=("$VM_NAME")
-$SMOLVM microvm start "$VM_NAME" > /dev/null 2>&1
+new_machine "$VM_NAME"
+machine start --name "$VM_NAME"
 
 # -- CLI: Sequential write
 
@@ -100,8 +94,8 @@ log "  [CLI] Sequential write (dd, ${DD_COUNT}MiB)"
 declare -a cli_write_mbps=()
 
 for i in $(seq 1 "$ITERATIONS"); do
-    output=$($SMOLVM microvm exec --name "$VM_NAME" -- sh -c "dd if=/dev/zero of=/tmp/bench_write bs=1M count=$DD_COUNT 2>&1" 2>/dev/null) || true
-    mbps=$(parse_dd_mbps "$output")
+    timed $SMOLVM machine exec --name "$VM_NAME" -- sh -c "dd if=/dev/zero of=/tmp/bench_write bs=1048576 count=$DD_COUNT conv=fsync 2>&1" > /dev/null
+    mbps=$(dd_mbps)
     cli_write_mbps+=("$mbps")
     log "    Run $i: ${mbps} MB/s"
 done
@@ -114,9 +108,9 @@ log "  [CLI] Sequential read (dd, ${DD_COUNT}MiB)"
 declare -a cli_read_mbps=()
 
 for i in $(seq 1 "$ITERATIONS"); do
-    $SMOLVM microvm exec --name "$VM_NAME" -- sh -c "echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true" > /dev/null 2>&1 || true
-    output=$($SMOLVM microvm exec --name "$VM_NAME" -- sh -c "dd if=/tmp/bench_write of=/dev/null bs=1M 2>&1" 2>/dev/null) || true
-    mbps=$(parse_dd_mbps "$output")
+    timed $SMOLVM machine exec --name "$VM_NAME" -- sh -c "echo 3 > /proc/sys/vm/drop_caches" > /dev/null
+    timed $SMOLVM machine exec --name "$VM_NAME" -- sh -c "dd if=/tmp/bench_write of=/dev/null bs=1048576 2>&1" > /dev/null
+    mbps=$(dd_mbps)
     cli_read_mbps+=("$mbps")
     log "    Run $i: ${mbps} MB/s"
 done
@@ -129,28 +123,23 @@ log "  [CLI] Small random IO (4K writes x 1000)"
 declare -a cli_random_times=()
 
 for i in $(seq 1 "$ITERATIONS"); do
-    duration=$(measure_ms $SMOLVM microvm exec --name "$VM_NAME" -- sh -c \
-        "j=0; while [ \$j -lt 1000 ]; do dd if=/dev/zero of=/tmp/rand_\$j bs=4096 count=1 2>/dev/null; j=\$((j+1)); done")
+    duration=$(timed $SMOLVM machine exec --name "$VM_NAME" -- sh -c "$RANDOM_IO" /tmp/rand)
     cli_random_times+=("$duration")
     log_result "$i" "$duration"
 done
 
-$SMOLVM microvm exec --name "$VM_NAME" -- sh -c "rm -f /tmp/bench_write /tmp/rand_*" > /dev/null 2>&1 || true
-cli_delete_vm "$VM_NAME"
+machine delete --name "$VM_NAME" -f
 
 # -- API: Setup
 
-ensure_server_running
+start_server
 
 API_VM_NAME="bench-ioapi-$$"
 
 log ""
 log "Setting up microVM for API tests..."
-api_post "/api/v1/microvms/$API_VM_NAME/stop" > /dev/null 2>&1 || true
-api_delete "/api/v1/microvms/$API_VM_NAME" > /dev/null 2>&1 || true
-api_post "/api/v1/microvms" "{\"name\":\"$API_VM_NAME\"}" > /dev/null
-_BENCH_VMS+=("$API_VM_NAME")
-api_post "/api/v1/microvms/$API_VM_NAME/start" > /dev/null
+new_api_machine "$API_VM_NAME"
+api_timed "/$API_VM_NAME/start" > /dev/null
 
 # -- API: Sequential write
 
@@ -160,10 +149,8 @@ log "  [API] Sequential write (dd, ${DD_COUNT}MiB)"
 declare -a api_write_mbps=()
 
 for i in $(seq 1 "$ITERATIONS"); do
-    response=$(api_post "/api/v1/microvms/$API_VM_NAME/exec" \
-        "{\"command\":[\"sh\",\"-c\",\"dd if=/dev/zero of=/tmp/bench_write bs=1M count=$DD_COUNT 2>&1\"]}") || true
-    output=$(python3 -c "import json,sys; d=json.loads(sys.stdin.read()); print(d.get('stdout','') + d.get('stderr',''))" <<< "$response") || true
-    mbps=$(parse_dd_mbps "$output")
+    api_exec_timed "$API_VM_NAME" sh -c "dd if=/dev/zero of=/tmp/bench_write bs=1048576 count=$DD_COUNT conv=fsync 2>&1" > /dev/null
+    mbps=$(dd_mbps)
     api_write_mbps+=("$mbps")
     log "    Run $i: ${mbps} MB/s"
 done
@@ -176,12 +163,9 @@ log "  [API] Sequential read (dd, ${DD_COUNT}MiB)"
 declare -a api_read_mbps=()
 
 for i in $(seq 1 "$ITERATIONS"); do
-    api_post "/api/v1/microvms/$API_VM_NAME/exec" \
-        '{"command":["sh","-c","echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true"]}' > /dev/null 2>&1 || true
-    response=$(api_post "/api/v1/microvms/$API_VM_NAME/exec" \
-        "{\"command\":[\"sh\",\"-c\",\"dd if=/tmp/bench_write of=/dev/null bs=1M 2>&1\"]}") || true
-    output=$(python3 -c "import json,sys; d=json.loads(sys.stdin.read()); print(d.get('stdout','') + d.get('stderr',''))" <<< "$response") || true
-    mbps=$(parse_dd_mbps "$output")
+    api_exec_timed "$API_VM_NAME" sh -c "echo 3 > /proc/sys/vm/drop_caches" > /dev/null
+    api_exec_timed "$API_VM_NAME" sh -c "dd if=/tmp/bench_write of=/dev/null bs=1048576 2>&1" > /dev/null
+    mbps=$(dd_mbps)
     api_read_mbps+=("$mbps")
     log "    Run $i: ${mbps} MB/s"
 done
@@ -194,26 +178,22 @@ log "  [API] Small random IO (4K writes x 1000)"
 declare -a api_random_times=()
 
 for i in $(seq 1 "$ITERATIONS"); do
-    duration=$(measure_ms curl -sf -X POST "$BENCH_API_URL/api/v1/microvms/$API_VM_NAME/exec" \
-        -H "Content-Type: application/json" \
-        -d '{"command":["sh","-c","j=0; while [ $j -lt 1000 ]; do dd if=/dev/zero of=/tmp/rand_$j bs=4096 count=1 2>/dev/null; j=$((j+1)); done"]}')
+    duration=$(api_exec_timed "$API_VM_NAME" sh -c "$RANDOM_IO" /tmp/rand)
     api_random_times+=("$duration")
     log_result "$i" "$duration"
 done
 
-api_delete_vm "$API_VM_NAME"
-
 # -- JSON output
 
-host_write_stats=$(calc_stats "$(IFS=,; echo "${host_write_mbps[*]}")")
-host_read_stats=$(calc_stats "$(IFS=,; echo "${host_read_mbps[*]}")")
-host_random_stats=$(calc_stats "$(IFS=,; echo "${host_random_times[*]}")")
-cli_write_stats=$(calc_stats "$(IFS=,; echo "${cli_write_mbps[*]}")")
-cli_read_stats=$(calc_stats "$(IFS=,; echo "${cli_read_mbps[*]}")")
-cli_random_stats=$(calc_stats "$(IFS=,; echo "${cli_random_times[*]}")")
-api_write_stats=$(calc_stats "$(IFS=,; echo "${api_write_mbps[*]}")")
-api_read_stats=$(calc_stats "$(IFS=,; echo "${api_read_mbps[*]}")")
-api_random_stats=$(calc_stats "$(IFS=,; echo "${api_random_times[*]}")")
+host_write_stats=$(stats "${host_write_mbps[@]}")
+host_read_stats=$(stats "${host_read_mbps[@]}")
+host_random_stats=$(stats "${host_random_times[@]}")
+cli_write_stats=$(stats "${cli_write_mbps[@]}")
+cli_read_stats=$(stats "${cli_read_mbps[@]}")
+cli_random_stats=$(stats "${cli_random_times[@]}")
+api_write_stats=$(stats "${api_write_mbps[@]}")
+api_read_stats=$(stats "${api_read_mbps[@]}")
+api_random_stats=$(stats "${api_random_times[@]}")
 
 python3 -c "
 import json
