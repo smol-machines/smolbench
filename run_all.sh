@@ -48,13 +48,15 @@ TMPDIR_BENCH=$(mktemp -d)
 
 trap 'rm -rf "$TMPDIR_BENCH"' EXIT
 
+failed=0
 IFS=',' read -ra SUITE_LIST <<< "$SUITES"
 for suite in "${SUITE_LIST[@]}"; do
     suite="${suite// /}"
     script="$SCRIPT_DIR/bench_${suite}.sh"
 
     if [[ ! -x "$script" ]]; then
-        log "Warning: $script not found or not executable"
+        log "Error: $script not found or not executable"
+        failed=1
         continue
     fi
 
@@ -65,7 +67,8 @@ for suite in "${SUITE_LIST[@]}"; do
         log "  $suite: ok"
     else
         log "  $suite: FAILED"
-        echo "{}" > "$TMPDIR_BENCH/${suite}.json"
+        echo "{\"$suite\": {\"error\": \"suite failed\"}}" > "$TMPDIR_BENCH/${suite}.json"
+        failed=1
     fi
 done
 
@@ -114,3 +117,4 @@ print("", file=sys.stderr)
 PYEOF
 
 log "Report: $OUTPUT"
+exit "$failed"

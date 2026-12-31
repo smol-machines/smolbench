@@ -15,8 +15,7 @@ BENCH_API_URL="http://127.0.0.1:$BENCH_API_PORT"
 ITERATIONS="${ITERATIONS:-5}"
 
 _BENCH_SERVER_PID=""
-_BENCH_VMS=()
-_BENCH_SANDBOXES=()
+_BENCH_MACHINES=()
 
 # --- Binary resolution ---
 
@@ -54,20 +53,36 @@ init_smolvm() {
 
 # --- Timing ---
 
-now_ms() {
-    if [[ "$(uname -s)" == "Linux" ]]; then
-        echo $(( $(date +%s%N) / 1000000 ))
-    else
-        python3 -c "import time; print(int(time.time() * 1000))"
+# Run a command and print how long it took in ms, measured inside one python
+# process so interpreter startup is not part of the sample. Its stdout goes
+# to $WORK/out. A failing command fails the suite.
+timed() {
+    python3 - "$WORK/out" "$@" << 'PYEOF'
+import subprocess, sys, time
+out, cmd = sys.argv[1], sys.argv[2:]
+start = time.perf_counter()
+proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+ms = (time.perf_counter() - start) * 1000
+open(out, "wb").write(proc.stdout)
+if proc.returncode != 0:
+    sys.stderr.write(f"{' '.join(cmd)} exited {proc.returncode}: {(proc.stdout + proc.stderr).decode(errors='replace')[-400:]}\n")
+    sys.exit(1)
+print(round(ms, 1))
+PYEOF
+}
+
+# Fail the suite unless the last timed command printed exactly $1.
+expect_out() {
+    local got
+    got="$(tr -d '\r' < "$WORK/out" | sed -e 's/[[:space:]]*$//')"
+    if [[ "$got" != "$1" ]]; then
+        log "    expected '$1', got '$got'"
+        exit 1
     fi
 }
 
-measure_ms() {
-    local start end
-    start=$(now_ms)
-    "$@" > /dev/null 2>&1 || true
-    end=$(now_ms)
-    echo $(( end - start ))
+add_ms() {
+    python3 -c "print(round($1 + $2, 1))"
 }
 
 # --- Stats ---
@@ -87,6 +102,10 @@ else:
          'stdDev': round(statistics.stdev(samples), 1), 'median': round(statistics.median(samples), 1), 'samples': samples}
 print(json.dumps(r))
 "
+}
+
+stats() {
+    calc_stats "$(IFS=,; echo "$*")"
 }
 
 # --- System info ---
@@ -137,78 +156,92 @@ print(json.dumps(info))
 
 # --- API server ---
 
-ensure_server_running() {
-    curl -sf "$BENCH_API_URL/health" > /dev/null 2>&1 && return 0
+start_server() {
+    if curl -s "$BENCH_API_URL/health" > /dev/null; then
+        log "Port $BENCH_API_PORT is already in use; set BENCH_API_PORT to a free one"
+        exit 1
+    fi
 
     log "Starting smolvm serve on port $BENCH_API_PORT..."
-    $SMOLVM serve start -l "127.0.0.1:$BENCH_API_PORT" > /dev/null 2>&1 &
+    $SMOLVM serve start -l "127.0.0.1:$BENCH_API_PORT" > "$WORK/serve.log" 2>&1 &
     _BENCH_SERVER_PID=$!
 
-    local i=0
-    while ! curl -sf "$BENCH_API_URL/health" > /dev/null 2>&1; do
-        i=$((i + 1))
-        if [[ $i -ge 30 ]]; then
-            echo "Error: Server failed to start after 30s" >&2
-            exit 1
-        fi
+    for _ in $(seq 1 30); do
         sleep 1
+        curl -sf "$BENCH_API_URL/health" > /dev/null && return 0
+        kill -0 "$_BENCH_SERVER_PID" 2> /dev/null || break
     done
-}
-
-stop_server() {
-    if [[ -n "$_BENCH_SERVER_PID" ]]; then
-        kill "$_BENCH_SERVER_PID" 2>/dev/null || true
-        wait "$_BENCH_SERVER_PID" 2>/dev/null || true
-        _BENCH_SERVER_PID=""
-    fi
+    log "smolvm serve did not become healthy: $(tail -c 400 "$WORK/serve.log")"
+    exit 1
 }
 
 # --- API helpers ---
 
-api_post() {
-    curl -sf -X POST "$BENCH_API_URL$1" -H "Content-Type: application/json" -d "${2:-{}}" 2>/dev/null
+# Time a POST to the machines API and leave the response in $WORK/out.
+api_timed() {
+    local empty='{}'
+    timed curl -sS --fail-with-body -X POST "$BENCH_API_URL/api/v1/machines$1" \
+        -H "Content-Type: application/json" -d "${2:-$empty}"
 }
 
 api_delete() {
-    curl -sf -X DELETE "$BENCH_API_URL$1" 2>/dev/null || true
+    timed curl -sS --fail-with-body -X DELETE "$BENCH_API_URL/api/v1/machines/$1" > /dev/null
 }
 
-# --- VM lifecycle ---
-
-cli_delete_vm() {
-    $SMOLVM microvm stop "$1" > /dev/null 2>&1 || true
-    $SMOLVM microvm delete "$1" -f > /dev/null 2>&1 || true
+# Time a command in a machine and leave its stdout in $WORK/out. The API
+# answers 200 whatever the command did, so its exit code is checked here.
+api_exec_timed() {
+    local body
+    body=$(python3 -c 'import json, sys; print(json.dumps({"command": sys.argv[1:]}))' "${@:2}")
+    api_timed "/$1/exec" "$body" && python3 - "$WORK/out" << 'PYEOF'
+import json, sys
+resp = json.load(open(sys.argv[1]))
+if resp["exitCode"] != 0:
+    sys.exit(f"API exec exited {resp['exitCode']}: {resp['stderr'][-400:]}")
+open(sys.argv[1], "w").write(resp["stdout"])
+PYEOF
 }
 
-cli_delete_sandbox() {
-    $SMOLVM sandbox stop "$1" > /dev/null 2>&1 || true
-    $SMOLVM sandbox delete "$1" -f > /dev/null 2>&1 || true
+# --- Machines ---
+
+machine() {
+    timed $SMOLVM machine "$@" > /dev/null
 }
 
-api_delete_vm() {
-    api_post "/api/v1/microvms/$1/stop" > /dev/null 2>&1 || true
-    api_delete "/api/v1/microvms/$1" > /dev/null 2>&1 || true
+new_machine() {
+    _BENCH_MACHINES+=("$1")
+    machine create --name "$1" "${@:2}"
 }
 
-api_delete_sandbox() {
-    api_post "/api/v1/sandboxes/$1/stop" > /dev/null 2>&1 || true
-    api_delete "/api/v1/sandboxes/$1?force=true" > /dev/null 2>&1 || true
+# $2: more JSON fields for the create request, such as '"cpus":4'.
+new_api_machine() {
+    _BENCH_MACHINES+=("$1")
+    api_timed "" "{\"name\":\"$1\"${2:+,$2}}" > /dev/null
 }
 
-# --- Cleanup ---
+# --- Setup and cleanup ---
 
+init_bench() {
+    init_smolvm
+    WORK="$(mktemp -d)"
+    trap cleanup_bench EXIT
+}
+
+# A machine the server started is deleted through the server: the CLI can
+# refuse it while the server still holds its process.
 cleanup_bench() {
-    for vm in "${_BENCH_VMS[@]:-}"; do
+    local vm
+    for vm in "${_BENCH_MACHINES[@]:-}"; do
         [[ -z "$vm" ]] && continue
-        cli_delete_vm "$vm"
-        api_delete_vm "$vm"
+        [[ -n "$_BENCH_SERVER_PID" ]] && { api_delete "$vm" 2> /dev/null || true; }
+        machine delete --name "$vm" --cascade 2> /dev/null || true
+        machine delete --name "$vm" -f 2> /dev/null || true
     done
-    for sb in "${_BENCH_SANDBOXES[@]:-}"; do
-        [[ -z "$sb" ]] && continue
-        cli_delete_sandbox "$sb"
-        api_delete_sandbox "$sb"
-    done
-    stop_server
+    if [[ -n "$_BENCH_SERVER_PID" ]]; then
+        kill "$_BENCH_SERVER_PID" 2> /dev/null || true
+        wait "$_BENCH_SERVER_PID" 2> /dev/null || true
+    fi
+    rm -rf "$WORK"
 }
 
 # --- Output (all to stderr, stdout reserved for JSON) ---

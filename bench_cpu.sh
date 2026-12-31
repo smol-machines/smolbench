@@ -17,9 +17,7 @@ ITERATIONS="${1:-${ITERATIONS:-5}}"
 EXEC_ITERATIONS=50
 VM_NAME="bench-cpu-$$"
 
-init_smolvm
-
-trap cleanup_bench EXIT
+init_bench
 
 log_header "CPU Performance Benchmarks"
 log "Iterations:      $ITERATIONS"
@@ -37,21 +35,17 @@ log "  [Host] Exec round-trip baseline ($EXEC_ITERATIONS iterations)"
 declare -a host_exec_times=()
 
 for i in $(seq 1 "$EXEC_ITERATIONS"); do
-    duration=$(measure_ms echo x)
+    duration=$(timed echo x)
     host_exec_times+=("$duration")
 done
 
-host_exec_stats_csv=$(IFS=,; echo "${host_exec_times[*]}")
 log "    Completed $EXEC_ITERATIONS iterations"
 
 # -- CLI: Setup
 
 log "Setting up microVM for CLI tests..."
-$SMOLVM microvm stop "$VM_NAME" > /dev/null 2>&1 || true
-$SMOLVM microvm delete "$VM_NAME" -f > /dev/null 2>&1 || true
-$SMOLVM microvm create "$VM_NAME" --cpus 4 --mem 1024 > /dev/null 2>&1
-_BENCH_VMS+=("$VM_NAME")
-$SMOLVM microvm start "$VM_NAME" > /dev/null 2>&1
+new_machine "$VM_NAME" --cpus 4 --mem 1024
+machine start --name "$VM_NAME"
 
 # -- CLI: Single-core CPU workload
 
@@ -61,7 +55,8 @@ log "  [CLI] Single-core CPU workload"
 declare -a cli_single_times=()
 
 for i in $(seq 1 "$ITERATIONS"); do
-    duration=$(measure_ms $SMOLVM microvm exec --name "$VM_NAME" -- sh -c "$CPU_WORKLOAD_SINGLE")
+    duration=$(timed $SMOLVM machine exec --name "$VM_NAME" -- sh -c "$CPU_WORKLOAD_SINGLE")
+    expect_out "done"
     cli_single_times+=("$duration")
     log_result "$i" "$duration"
 done
@@ -74,7 +69,8 @@ log "  [CLI] Multi-core CPU workload (4 parallel)"
 declare -a cli_multi_times=()
 
 for i in $(seq 1 "$ITERATIONS"); do
-    duration=$(measure_ms $SMOLVM microvm exec --name "$VM_NAME" -- sh -c "$CPU_WORKLOAD_MULTI")
+    duration=$(timed $SMOLVM machine exec --name "$VM_NAME" -- sh -c "$CPU_WORKLOAD_MULTI")
+    expect_out "done"
     cli_multi_times+=("$duration")
     log_result "$i" "$duration"
 done
@@ -87,28 +83,25 @@ log "  [CLI] Exec round-trip overhead ($EXEC_ITERATIONS iterations)"
 declare -a cli_exec_times=()
 
 for i in $(seq 1 "$EXEC_ITERATIONS"); do
-    duration=$(measure_ms $SMOLVM microvm exec --name "$VM_NAME" echo x)
+    duration=$(timed $SMOLVM machine exec --name "$VM_NAME" -- echo x)
+    expect_out x
     cli_exec_times+=("$duration")
 done
 
-cli_exec_stats_csv=$(IFS=,; echo "${cli_exec_times[*]}")
 log "    Completed $EXEC_ITERATIONS iterations"
 
-cli_delete_vm "$VM_NAME"
+machine delete --name "$VM_NAME" -f
 
 # -- API: Setup
 
-ensure_server_running
+start_server
 
 API_VM_NAME="bench-cpuapi-$$"
 
 log ""
 log "Setting up microVM for API tests..."
-api_post "/api/v1/microvms/$API_VM_NAME/stop" > /dev/null 2>&1 || true
-api_delete "/api/v1/microvms/$API_VM_NAME" > /dev/null 2>&1 || true
-api_post "/api/v1/microvms" "{\"name\":\"$API_VM_NAME\",\"cpus\":4,\"memoryMb\":1024}" > /dev/null
-_BENCH_VMS+=("$API_VM_NAME")
-api_post "/api/v1/microvms/$API_VM_NAME/start" > /dev/null
+new_api_machine "$API_VM_NAME" '"cpus":4,"memoryMb":1024'
+api_timed "/$API_VM_NAME/start" > /dev/null
 
 # -- API: Single-core CPU workload
 
@@ -118,9 +111,8 @@ log "  [API] Single-core CPU workload"
 declare -a api_single_times=()
 
 for i in $(seq 1 "$ITERATIONS"); do
-    duration=$(measure_ms curl -sf -X POST "$BENCH_API_URL/api/v1/microvms/$API_VM_NAME/exec" \
-        -H "Content-Type: application/json" \
-        -d "{\"command\":[\"sh\",\"-c\",\"$CPU_WORKLOAD_SINGLE\"]}")
+    duration=$(api_exec_timed "$API_VM_NAME" sh -c "$CPU_WORKLOAD_SINGLE")
+    expect_out "done"
     api_single_times+=("$duration")
     log_result "$i" "$duration"
 done
@@ -133,9 +125,8 @@ log "  [API] Multi-core CPU workload (4 parallel)"
 declare -a api_multi_times=()
 
 for i in $(seq 1 "$ITERATIONS"); do
-    duration=$(measure_ms curl -sf -X POST "$BENCH_API_URL/api/v1/microvms/$API_VM_NAME/exec" \
-        -H "Content-Type: application/json" \
-        -d "{\"command\":[\"sh\",\"-c\",\"$CPU_WORKLOAD_MULTI\"]}")
+    duration=$(api_exec_timed "$API_VM_NAME" sh -c "$CPU_WORKLOAD_MULTI")
+    expect_out "done"
     api_multi_times+=("$duration")
     log_result "$i" "$duration"
 done
@@ -148,26 +139,22 @@ log "  [API] Exec round-trip overhead ($EXEC_ITERATIONS iterations)"
 declare -a api_exec_times=()
 
 for i in $(seq 1 "$EXEC_ITERATIONS"); do
-    duration=$(measure_ms curl -sf -X POST "$BENCH_API_URL/api/v1/microvms/$API_VM_NAME/exec" \
-        -H "Content-Type: application/json" \
-        -d '{"command":["echo","x"]}')
+    duration=$(api_exec_timed "$API_VM_NAME" echo x)
+    expect_out x
     api_exec_times+=("$duration")
 done
 
-api_exec_stats_csv=$(IFS=,; echo "${api_exec_times[*]}")
 log "    Completed $EXEC_ITERATIONS iterations"
-
-api_delete_vm "$API_VM_NAME"
 
 # -- JSON output
 
-host_exec_stats=$(calc_stats "$host_exec_stats_csv")
-cli_single_stats=$(calc_stats "$(IFS=,; echo "${cli_single_times[*]}")")
-cli_multi_stats=$(calc_stats "$(IFS=,; echo "${cli_multi_times[*]}")")
-cli_exec_stats=$(calc_stats "$cli_exec_stats_csv")
-api_single_stats=$(calc_stats "$(IFS=,; echo "${api_single_times[*]}")")
-api_multi_stats=$(calc_stats "$(IFS=,; echo "${api_multi_times[*]}")")
-api_exec_stats=$(calc_stats "$api_exec_stats_csv")
+host_exec_stats=$(stats "${host_exec_times[@]}")
+cli_single_stats=$(stats "${cli_single_times[@]}")
+cli_multi_stats=$(stats "${cli_multi_times[@]}")
+cli_exec_stats=$(stats "${cli_exec_times[@]}")
+api_single_stats=$(stats "${api_single_times[@]}")
+api_multi_stats=$(stats "${api_multi_times[@]}")
+api_exec_stats=$(stats "${api_exec_times[@]}")
 
 python3 -c "
 import json
