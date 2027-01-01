@@ -3,11 +3,13 @@ import hashlib
 import json
 import subprocess
 
+import pytest
+
+from bench import browser_fanout, browsergym_fanout
 from bench.browser_fanout import (
     parse_action,
     run_docker_action,
     screenshots_are_unique,
-    without_screenshots,
 )
 
 
@@ -90,10 +92,17 @@ def test_docker_runs_the_same_worker_without_a_shell(monkeypatch) -> None:
     assert "/bin/bash" not in observed["command"]
 
 
-def test_public_json_omits_embedded_screenshots() -> None:
-    assert without_screenshots(
-        {"results": [{"branch_id": "one", "screenshot_base64": "large"}]}
-    ) == {"results": [{"branch_id": "one"}]}
+@pytest.mark.parametrize(
+    ("module", "kept"),
+    [
+        pytest.param(browser_fanout, {"branch_id": "one"}, id="browser_fanout"),
+        pytest.param(browsergym_fanout, {"label": "correct"}, id="browsergym_fanout"),
+    ],
+)
+def test_public_json_omits_embedded_screenshots(module, kept) -> None:
+    assert module.without_screenshots(
+        {"results": [{**kept, "screenshot_base64": "large"}]}
+    ) == {"results": [kept]}
 
 
 def test_every_branch_must_produce_a_distinct_screenshot() -> None:

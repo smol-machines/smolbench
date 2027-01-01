@@ -8,7 +8,6 @@ from bench.browsergym_fanout import (
     candidates,
     parse_action,
     run_docker_action,
-    without_screenshots,
 )
 
 
@@ -118,9 +117,3 @@ def test_docker_uses_pinned_worker_without_a_shell(monkeypatch) -> None:
         "click('{target_bid}')",
     ]
     assert "/bin/bash" not in observed["command"]
-
-
-def test_public_json_removes_screenshot_payloads() -> None:
-    assert without_screenshots(
-        {"results": [{"label": "correct", "screenshot_base64": "large"}]}
-    ) == {"results": [{"label": "correct"}]}

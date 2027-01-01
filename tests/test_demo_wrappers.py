@@ -1,44 +1,30 @@
 import subprocess
 from pathlib import Path
 
+import pytest
+
 
 ROOT = Path(__file__).parents[1]
 
 
-def test_terminal_wrapper_rejects_ambiguous_output_argument() -> None:
+@pytest.mark.parametrize(
+    ("script", "message"),
+    [
+        ("demo-terminal-bench.sh", "Set OUTPUT="),
+        ("demo-browsergym-branch.sh", "Usage:"),
+        ("demo-tau2-branch.sh", "Usage:"),
+    ],
+)
+def test_wrapper_rejects_an_output_argument(script: str, message: str) -> None:
     result = subprocess.run(
-        [str(ROOT / "demo-terminal-bench.sh"), "--output", "/tmp/ignored.json"],
+        [str(ROOT / script), "--output", "/tmp/ignored.json"],
         cwd=ROOT,
         text=True,
         capture_output=True,
     )
 
     assert result.returncode == 2
-    assert "Set OUTPUT=" in result.stderr
-
-
-def test_browsergym_wrapper_rejects_arguments() -> None:
-    result = subprocess.run(
-        [str(ROOT / "demo-browsergym-branch.sh"), "--output", "/tmp/ignored.json"],
-        cwd=ROOT,
-        text=True,
-        capture_output=True,
-    )
-
-    assert result.returncode == 2
-    assert "Usage:" in result.stderr
-
-
-def test_tau2_wrapper_rejects_arguments() -> None:
-    result = subprocess.run(
-        [str(ROOT / "demo-tau2-branch.sh"), "--output", "/tmp/ignored.json"],
-        cwd=ROOT,
-        text=True,
-        capture_output=True,
-    )
-
-    assert result.returncode == 2
-    assert "Usage:" in result.stderr
+    assert message in result.stderr
 
 
 def test_branch_state_wrapper_validates_fanout_before_using_smolvm() -> None:
